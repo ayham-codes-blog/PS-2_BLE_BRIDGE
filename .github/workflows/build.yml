@@ -1,33 +1,30 @@
-name: Build PS2 BLE Bridge
-
-on:
-  workflow_dispatch:
-  push:
-    branches: [ main ]
-
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      
-      - name: Install arduino-cli, ESP32 core 3.x, and NimBLE-Arduino 2.x
-        run: |
-          curl -fsSL https://raw.githubusercontent.com/arduino/arduino-cli/master/install.sh | sh
-          sudo mv bin/arduino-cli /usr/local/bin/
-          arduino-cli core update-index --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
-          arduino-cli core install esp32:esp32@3.1.3 --additional-urls https://espressif.github.io/arduino-esp32/package_esp32_index.json
-          arduino-cli lib install "NimBLE-Arduino@2.2.3"
-
       - name: Compile sketch with NVS and partition wrap flags
         run: |
+          python3 - <<'PY'
+          with open("ps2_ble/ps2_ble.ino", "r", encoding="utf-8") as f:
+              src = f.read()
+
+          marker_start = '// ===================== NVS / flash isolation ====================='
+          marker_end = '// ===================== Logging (native USB and UART0) ====================='
+          if marker_start in src and marker_end in src:
+              i = src.index(marker_start)
+              j = src.index(marker_end)
+              wrap_block = src[i:j]
+              ino_body = src[:i] + 'extern "C" const esp_partition_t* __real_esp_partition_find_first(esp_partition_type_t, esp_partition_subtype_t, const char*);\n\n' + src[j:]
+              wrap_cpp = (
+                  '#include <Arduino.h>\n'
+                  '#include <nvs.h>\n'
+                  '#include <nvs_flash.h>\n'
+                  '#include <esp_partition.h>\n'
+                  '#include <string.h>\n'
+                  '#define PS2_NVS "nvs_ps2"\n\n'
+                  + wrap_block
+              )
+              with open("ps2_ble/nvs_wrap.cpp", "w", encoding="utf-8") as f:
+                  f.write(wrap_cpp)
+              with open("ps2_ble/ps2_ble.ino", "w", encoding="utf-8") as f:
+                  f.write(ino_body)
+          PY
           WRAP_FLAGS=(
             -Wl,--wrap=nvs_flash_init
             -Wl,--wrap=nvs_flash_init_partition
