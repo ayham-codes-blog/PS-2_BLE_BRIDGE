@@ -1,0 +1,111 @@
+name: Build PS2 BLE Bridge
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install arduino-cli, ESP32 core 3.x, and NimBLE-Arduino 2.x
+        run: |
+          curl -fsSL https://githubusercontent.com | sh
+          sudo mv bin/arduino-cli /usr/local/bin/
+          arduino-cli core update-index --additional-urls https://github.io
+          arduino-cli core install esp32:esp32@3.1.3 --additional-urls https://github.io
+          arduino-cli lib install "NimBLE-Arduino@2.2.3"
+
+      - name: Compile sketch with NVS and partition wrap flags
+        run: |
+          WRAP_FLAGS=(
+            -Wl,--wrap=nvs_flash_init
+            -Wl,--wrap=nvs_flash_init_partition
+            -Wl,--wrap=nvs_flash_init_partition_ptr
+            -Wl,--wrap=nvs_flash_erase
+            -Wl,--wrap=nvs_flash_erase_partition
+            -Wl,--wrap=nvs_flash_erase_partition_ptr
+            -Wl,--wrap=nvs_flash_deinit
+            -Wl,--wrap=nvs_flash_deinit_partition
+            -Wl,--wrap=nvs_flash_secure_init
+            -Wl,--wrap=nvs_flash_secure_init_partition
+            -Wl,--wrap=nvs_open
+            -Wl,--wrap=nvs_open_from_partition
+            -Wl,--wrap=nvs_get_stats
+            -Wl,--wrap=nvs_entry_find
+            -Wl,--wrap=esp_partition_find_first
+            -Wl,--wrap=esp_partition_erase_range
+            -Wl,--wrap=esp_partition_write
+            -Wl,--wrap=esp_partition_write_raw
+          )
+          mkdir -p out
+          arduino-cli compile \
+            --fqbn "esp32:esp32:esp32s3:FlashSize=16M,PSRAM=opi,PartitionScheme=huge_app,USBMode=hwcdc,CDCOnBoot=cdc" \
+            --build-property "compiler.c.elf.extra_flags=${WRAP_FLAGS[*]}" \
+            --output-dir out \
+            ps2_ble
+
+      - name: Patch live partition table and build partitions_new.bin
+        run: |
+          GEN=$(find "$HOME/.arduino15/packages/esp32" -name gen_esp32part.py | head -n1)
+          python3 "$GEN" part_table.bin current.csv
+          echo "=== CURRENT PARTITION TABLE ==="
+          cat current.csv
+          python3 - <<'PY'
+          import math, os, re
+
+          bin_size = os.path.getsize("out/ps2_ble.ino.bin")
+          app_size = math.ceil(bin_size / 0x10000) * 0x10000
+          assert app_size <= 0x1F0000, f"App too large: {hex(app_size)}"
+
+          with open("current.csv", "r", encoding="utf-8") as f:
+              lines = [l.rstrip("\n") for l in f]
+
+          used_ota = set()
+          out = []
+          for line in lines:
+              s = line.strip()
+              if not s or s.startswith("#"):
+                  out.append(line)
+                  continue
+              parts = [p.strip() for p in s.split(",")]
+              while len(parts) < 6:
+                  parts.append("")
+              name, ptype, subtype, offset, size, flags = parts[:6]
+              if subtype.startswith("ota_"):
+                  used_ota.add(int(subtype.split("_")[1]))
+              if name == "xiaozhi-gemini":
+                  size = "0x280000"
+              if name == "nvs_apps":
+                  next_ota = max(used_ota) + 1
+                  out.append(f"nvs_ps2, data, nvs, 0xA00000, 0x10000,")
+                  out.append(f"ps2-ble, app, ota_{next_ota}, 0xA10000, 0x{app_size:X},")
+              out.append(f"{name}, {ptype}, {subtype}, {offset}, {size}, {flags}")
+
+          with open("partitions_new.csv", "w", encoding="utf-8") as f:
+              f.write("\n".join(out) + "\n")
+          print(f"Compiled ps2_ble.ino.bin: {bin_size} bytes -> slot size 0x{app_size:X}")
+          print("Flash partitions_new.bin at 0x8000")
+          print("Flash ps2_ble.ino.bin    at 0xA10000")
+          PY
+          echo "=== NEW PARTITION TABLE ==="
+          cat partitions_new.csv
+          python3 "$GEN" partitions_new.csv out/partitions_new.bin
+
+      - name: Upload flashable binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: ps2-ble-flash-files
+          path: |
+            out/partitions_new.bin
+            out/ps2_ble.ino.bin
+            
