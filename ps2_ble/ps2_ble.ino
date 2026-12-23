@@ -2,8 +2,12 @@
  * PS/2 keyboard + PS/2 mouse -> one composite BLE HID device
  * ESP32-S3-N16R8, Arduino core 3.x, NimBLE-Arduino 2.x
  *
- * Mouse:    DATA=GPIO1  CLK=GPIO2
- * Keyboard: DATA=GPIO5  CLK=GPIO6     BOOT (GPIO0) held 3 s = back to boot-menu
+ * Port A: DATA=GPIO1  CLK=GPIO2
+ * Port B: DATA=GPIO5  CLK=GPIO6  (shared with the Sega port: never use both at once)
+ * Each port auto-detects a keyboard or a mouse.
+ *
+ * Ctrl+Alt+F12 (or the "screen" command) turns the TFT off / on.
+ * BOOT (GPIO0) held 3 s = back to boot-menu
  *
  * All NVS access is redirected to the "nvs_ps2" partition. This needs the
  * -Wl,--wrap=... linker flags from the GitHub workflow.
@@ -20,12 +24,18 @@
 #include <hal/gpio_ll.h>
 #include <stdarg.h>
 
-#define PIN_M_DATA 1
-#define PIN_M_CLK  2
-#define PIN_K_DATA 5
-#define PIN_K_CLK  6
+#define PIN_A_DATA 1
+#define PIN_A_CLK  2
+#define PIN_B_DATA 5
+#define PIN_B_CLK  6
+#define PIN_LCD_LED  39
+#define PIN_LCD_SCK  48
+#define PIN_LCD_MOSI 12
+#define PIN_LCD_DC   47
+#define PIN_LCD_RST  3
 #define PIN_BOOT   0
 #define PS2_NVS    "nvs_ps2"
+struct KbdState;   // declared early for the Arduino auto-generated prototypes
 
 // ===================== NVS / flash isolation =====================
 extern "C" {
@@ -187,7 +197,7 @@ static void IRAM_ATTR ps2Isr(void* arg) {
 void Ps2Port::begin(uint8_t c, uint8_t d) { clk = c; dat = d; attach(); }
 void Ps2Port::attach() {
   digitalWrite(clk, HIGH); digitalWrite(dat, HIGH);
-  pinMode(clk, INPUT | OUTPUT_OPEN_DRAIN);   // external dividers set the level, no internal pulls
+  pinMode(clk, INPUT | OUTPUT_OPEN_DRAIN);   // external resistors set the level, no internal pulls
   pinMode(dat, INPUT | OUTPUT_OPEN_DRAIN);
   digitalWrite(clk, HIGH); digitalWrite(dat, HIGH);
   mode = L_RX; bits = 0; head = tail = 0;
@@ -214,8 +224,15 @@ static void kbdPublish() {
   memcpy(r + 2, kKeys, 6);
   kbdQueue(r);
 }
+static volatile bool screenToggleReq = false;
+static bool f12Held = false;            // F12 used by the hotkey: never sent to the host
+
 static void kbdKey(uint8_t usage, bool down) {
   if (!usage) return;
+  if (usage == 0x45) {                  // F12
+    if (f12Held) { if (!down) f12Held = false; return; }
+    if (down && (kMods & 0x11) && (kMods & 0x44)) { f12Held = true; screenToggleReq = true; return; }
+  }
   if (usage >= 0xE0) {
     uint8_t bit = 1 << (usage - 0xE0), old = kMods;
     kMods = down ? (kMods | bit) : (kMods & ~bit);
@@ -231,7 +248,7 @@ static void kbdKey(uint8_t usage, bool down) {
     for (int i = 0; i < 6; i++)
       if (!kKeys[i]) { kKeys[i] = usage; kbdPublish(); return; }
 }
-static void kbdReleaseAll() { kMods = 0; memset(kKeys, 0, 6); kbdPublish(); }
+static void kbdReleaseAll() { f12Held = false; kMods = 0; memset(kKeys, 0, 6); kbdPublish(); }
 
 static int32_t mX = 0, mY = 0, mW = 0;
 static uint8_t mBtn = 0, mBtnSent = 0;
@@ -289,19 +306,18 @@ static uint8_t set2Ext(uint8_t c) {
   }
 }
 
-static bool kExt = false, kBrk = false;
-static uint8_t kSkip = 0;
+struct KbdState { bool ext, brk; uint8_t skip; };
 
 static void pausePulse() { kbdKey(0x48, true); kbdKey(0x48, false); }   // Pause has no break code
 
-static void kbdDecode(uint8_t c) {
-  if (kSkip) { if (--kSkip == 0) pausePulse(); return; }
-  if (c == 0xE1) { kSkip = 7; return; }               // E1 14 77 E1 F0 14 F0 77
-  if (c == 0xE0) { kExt = true; return; }
-  if (c == 0xF0) { kBrk = true; return; }
-  if (c == 0x00 || c == 0xFF) { kbdReleaseAll(); kExt = kBrk = false; return; }  // overrun
-  bool ext = kExt, brk = kBrk;
-  kExt = kBrk = false;
+static void kbdDecode(KbdState& k, uint8_t c) {
+  if (k.skip) { if (--k.skip == 0) pausePulse(); return; }
+  if (c == 0xE1) { k.skip = 7; return; }              // E1 14 77 E1 F0 14 F0 77
+  if (c == 0xE0) { k.ext = true; return; }
+  if (c == 0xF0) { k.brk = true; return; }
+  if (c == 0x00 || c == 0xFF) { kbdReleaseAll(); k.ext = k.brk = false; return; }  // overrun
+  bool ext = k.ext, brk = k.brk;
+  k.ext = k.brk = false;
   if (ext && c == 0x7E) { if (!brk) pausePulse(); return; }   // Ctrl+Pause
   if (!ext && c == 0x84) { kbdKey(0x46, !brk); return; }      // Alt+PrintScreen
   uint8_t u = ext ? set2Ext(c) : (c < sizeof(SET2) ? SET2[c] : 0);
@@ -311,45 +327,55 @@ static void kbdDecode(uint8_t c) {
 // ===================== Non-blocking device engine =====================
 struct Op { uint8_t tx, nresp; uint16_t ms; };
 enum : uint8_t { D_ABSENT, D_INIT, D_READY };
+enum : uint8_t { R_NONE, R_KBD, R_MOUSE };
+static const char* const ROLE_NAME[] = {"absent", "keyboard", "mouse"};
 
+// reset -> AA; a following 00 means mouse, silence means keyboard
+static const Op RESET_OP[] = { {0xFF,1,2500} };
 static const Op MOUSE_INIT[] = {
-  {0xFF,2,1500},                                        // reset -> AA 00
   {0xF3,0,0},{200,0,0},{0xF3,0,0},{100,0,0},{0xF3,0,0},{80,0,0},
   {0xF2,1,100},                                         // id: 3 = wheel, 0 = 3-byte
   {0xF3,0,0},{100,0,0},{0xF4,0,0} };
-static Op KBD_INIT[] = {
-  {0xFF,1,1500},{0xF0,0,0},{0x02,0,0},{0xED,0,0},{0x00,0,0},{0xF4,0,0} };
-static Op KBD_LED[]   = { {0xED,0,0},{0x00,0,0} };
-static Op KBD_PROBE[] = { {0xEE,0,0} };
-static const Op MOUSE_PROBE[] = { {0xF2,1,100} };
+static Op KBD_INIT[] = { {0xF0,0,0},{0x02,0,0},{0xED,0,0},{0x00,0,0},{0xF4,0,0} };
+static Op KBD_LED[2][2] = { { {0xED,0,0},{0x00,0,0} }, { {0xED,0,0},{0x00,0,0} } };
+static const Op KBD_PROBE[] = { {0xEE,0,0} };
+static const Op ID_PROBE[]  = { {0xF2,1,100} };
+#define ID_WAIT_MS 400
 
 struct Device {
   Ps2Port port;
   const char* name;
-  bool mouse;
-  uint8_t state;
-  const Op* script; uint8_t len, idx, got, resp[2], retries, phase;  // phase: 0 send,1 wire,2 ack,3 resp
-  uint32_t t, retryAt, lowSince;
-  bool probing, unplugged;
+  uint8_t index;
+  uint8_t role, state;
+  const Op* script; uint8_t len, idx, got, resp[2], retries, phase;  // phase: 0 send,1 wire,2 ack,3 resp,4 id wait
+  uint32_t t, retryAt, lowSince, highSince;
+  bool probing, unplugged, ledPending;
   uint8_t fails;
-  uint8_t id, pkt[4], plen, hotplug; uint32_t lastByte;
+  uint8_t id, pkt[4], plen, hotplug; uint32_t lastByte, lastMsg;
+  KbdState ks;
 
   bool busy() const { return script != nullptr; }
+  bool linesHigh() const { return digitalRead(port.clk) && digitalRead(port.dat); }
 
   void run(const Op* s, uint8_t n) { script = s; len = n; idx = 0; retries = 0; phase = 0; got = 0; }
 
+  void releaseInputs() {
+    if (role == R_MOUSE) { mouseButtons(0); mX = mY = mW = 0; }
+    if (role == R_KBD)   kbdReleaseAll();
+    plen = 0; hotplug = 0; ks = {};
+  }
+
   void startInit() {
-    state = D_INIT; probing = false; plen = 0; hotplug = 0; id = 0;
+    releaseInputs();
+    role = R_NONE; state = D_INIT; probing = false; id = 0;
     port.head = port.tail;
-    if (mouse) run(MOUSE_INIT, sizeof(MOUSE_INIT) / sizeof(Op));
-    else       run(KBD_INIT, sizeof(KBD_INIT) / sizeof(Op));
+    run(RESET_OP, 1);
   }
 
   void gone(const char* why) {
-    script = nullptr; state = D_ABSENT;
+    releaseInputs();
+    script = nullptr; state = D_ABSENT; role = R_NONE; probing = false;
     retryAt = millis() + (fails > 4 ? 30000 : 3000);   // back off if it never accepts commands
-    if (mouse) { mouseButtons(0); mX = mY = mW = 0; plen = 0; }
-    else       { kbdReleaseAll(); kExt = kBrk = false; kSkip = 0; }
     if (why) logf("[%s] %s (retrying)", name, why);
   }
 
@@ -360,20 +386,18 @@ struct Device {
       return;
     }
     if (fails < 10) fails++;
-    static uint32_t lastMsg[2];
-    bool say = millis() - lastMsg[mouse] > 15000;
-    if (say) lastMsg[mouse] = millis();
+    bool say = millis() - lastMsg > 15000;
+    if (say) lastMsg = millis();
     gone(say ? why : nullptr);
   }
 
   void done() {
-    bool wasInit = state == D_INIT && !probing;
     script = nullptr;
     if (probing) { probing = false; logf("[test] %s answered: host->device path works", name); return; }
-    if (wasInit) {
+    if (state == D_INIT) {
       state = D_READY; fails = 0;
-      if (mouse) logf("[mouse] ready, id=%u (%s)", id, id == 3 ? "wheel" : "3-byte");
-      else       logf("[keyboard] ready");
+      if (role == R_MOUSE) logf("[%s] mouse ready, id=%u (%s)", name, id, id == 3 ? "wheel" : "3-byte");
+      else                 logf("[%s] keyboard ready", name);
     }
   }
 
@@ -382,10 +406,33 @@ struct Device {
     if (++idx >= len) done();
   }
 
+  void becomeMouse() {
+    role = R_MOUSE;
+    run(MOUSE_INIT, sizeof(MOUSE_INIT) / sizeof(Op));
+  }
+  void becomeKeyboard() {
+    role = R_KBD; ledPending = false;
+    run(KBD_INIT, sizeof(KBD_INIT) / sizeof(Op));
+  }
+
+  // Listen-only fallback: a keyboard that never accepts commands still types.
+  // Needs two failed attempts first, so a mouse left streaming is not read as keys.
+  void strayByte(uint8_t c) {
+    if (role == R_MOUSE) return;
+    if (role == R_NONE) {
+      if (fails < 2 || c == 0xAA || c == 0x00 || c == 0xFA || c == 0xFE || c == 0xFC || c == 0xEE) return;
+      role = R_KBD;
+      logf("[%s] keyboard (listen only)", name);
+    }
+    kbdDecode(ks, c);
+  }
+
   void idleByte(uint8_t c) {
-    if (!mouse) {
-      if (c == 0xAA && state != D_INIT && !kExt && !kBrk) { logf("[keyboard] re-plugged"); kbdReleaseAll(); startInit(); return; }
-      kbdDecode(c);              // works even if the keyboard never accepted a command
+    if (role != R_MOUSE) {
+      if (c == 0xAA && state != D_INIT && !ks.ext && !ks.brk) {   // power-on self-test: (re)plugged
+        startInit(); return;
+      }
+      strayByte(c);
       return;
     }
     if (state != D_READY) return;
@@ -409,18 +456,26 @@ struct Device {
   }
 
   void scriptByte(uint8_t c) {
+    if (phase == 4) {                                    // byte following AA
+      if (c == 0x00) becomeMouse();
+      else { becomeKeyboard(); kbdDecode(ks, c); }
+      return;
+    }
     const Op& op = script[idx];
     if (phase == 2) {
       if (c == 0xFA || (op.tx == 0xEE && c == 0xEE)) {
         if (op.nresp) { phase = 3; t = millis(); } else advance();
       } else if (c == 0xFE) {
         if (++retries > 3) fail("kept asking to resend"); else phase = 0;
-      } else if (!mouse) kbdDecode(c);
+      } else strayByte(c);
     } else if (phase == 3) {
       if (got < 2) resp[got] = c;
       if (++got >= op.nresp) {
-        if (op.tx == 0xFF && resp[0] != 0xAA) { fail("self-test failed"); return; }
-        if (op.tx == 0xF2) id = resp[0];
+        if (op.tx == 0xFF) {
+          if (resp[0] != 0xAA) { fail("self-test failed"); return; }
+          phase = 4; t = millis(); return;
+        }
+        if (op.tx == 0xF2 && !probing) id = resp[0];
         advance();
       }
     } else idleByte(c);
@@ -430,14 +485,18 @@ struct Device {
     port.service();
     uint32_t now = millis();
 
-    // Unplugged = the divider's lower resistor holds both lines low.
+    // Unplugged = the pull-down resistors hold both lines low.
     if (port.mode == L_RX && !digitalRead(port.clk) && !digitalRead(port.dat)) {
+      highSince = 0;
       if (!lowSince) lowSince = now;
       else if (now - lowSince > 500 && !unplugged) {
         unplugged = true; fails = 0;
-        gone(state != D_ABSENT ? "unplugged" : nullptr);
+        gone(state != D_ABSENT || role != R_NONE ? "unplugged" : nullptr);
       }
-    } else if (port.mode == L_RX) { lowSince = 0; unplugged = false; }
+    } else if (port.mode == L_RX) {
+      lowSince = 0; unplugged = false;
+      if (!linesHigh()) highSince = 0; else if (!highSince) highSince = now;
+    }
 
     if (script && phase == 0 && port.idle() && port.head == port.tail) {
       port.startTx(script[idx].tx); phase = 1; t = now;
@@ -452,17 +511,69 @@ struct Device {
 
     if (script && phase == 2 && millis() - t > 100) fail("no ACK byte");
     if (script && phase == 3 && millis() - t > script[idx].ms) fail("no response");
+    if (script && phase == 4 && millis() - t > ID_WAIT_MS && port.idle() && port.head == port.tail) becomeKeyboard();
 
-    if (hotplug == 2 && millis() - lastByte > 100 && !script) { logf("[mouse] re-plugged"); startInit(); }
+    if (hotplug == 2 && millis() - lastByte > 100 && !script) { logf("[%s] mouse re-plugged", name); startInit(); }
 
+    // Only transmit once both lines have been steadily high (something is there).
     if (state == D_ABSENT && !script && (int32_t)(now - retryAt) >= 0) {
-      retryAt = now + 3000;
-      if (digitalRead(port.clk) && port.idle()) startInit();
+      if (highSince && now - highSince > 100 && port.idle()) startInit();
     }
   }
 };
 
-static Device kbd, mouse;
+static Device devs[2];
+
+// ===================== TFT power (CS is tied low) =====================
+static bool screenOn = true;
+static uint32_t dispOnAt = 0, screenChangedAt = 0;
+
+static void lcdCommand(uint8_t c) {            // slow bit-banged SPI, about 100 kHz
+  digitalWrite(PIN_LCD_DC, LOW);
+  for (int i = 7; i >= 0; i--) {
+    digitalWrite(PIN_LCD_SCK, LOW);
+    digitalWrite(PIN_LCD_MOSI, (c >> i) & 1);
+    delayMicroseconds(5);
+    digitalWrite(PIN_LCD_SCK, HIGH);
+    delayMicroseconds(5);
+  }
+}
+
+static void outputAt(int pin, int level) {     // set the level first: no glitch
+  digitalWrite(pin, level); pinMode(pin, OUTPUT); digitalWrite(pin, level);
+}
+
+static void screenBegin() {
+  outputAt(PIN_LCD_RST, HIGH);                 // never reset: keeps boot-menu's picture
+  outputAt(PIN_LCD_LED, HIGH);
+  outputAt(PIN_LCD_SCK, LOW);
+  outputAt(PIN_LCD_MOSI, LOW);
+  outputAt(PIN_LCD_DC, LOW);
+}
+
+static void screenSet(bool on) {
+  if (on == screenOn || millis() - screenChangedAt < 200) return;  // panel needs >120 ms
+  screenOn = on; screenChangedAt = millis();
+  if (on) {
+    lcdCommand(0x11);                          // SLPOUT
+    dispOnAt = millis() + 120;
+  } else {
+    dispOnAt = 0;
+    digitalWrite(PIN_LCD_LED, LOW);
+    lcdCommand(0x28);                          // DISPOFF
+    lcdCommand(0x10);                          // SLPIN
+  }
+  logf("[screen] %s", on ? "on" : "off");
+}
+
+static void screenService() {
+  if (screenToggleReq) { screenToggleReq = false; screenSet(!screenOn); }
+  if (dispOnAt && (int32_t)(millis() - dispOnAt) >= 0) {
+    dispOnAt = 0;
+    lcdCommand(0x29);                          // DISPON
+    digitalWrite(PIN_LCD_LED, HIGH);
+  }
+}
 
 // ===================== BLE =====================
 static const uint8_t REPORT_MAP[] = {
@@ -488,7 +599,6 @@ class ServerCb : public NimBLEServerCallbacks {
   }
   void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int) override {
     bleUp = false; bleChanged = true;
-    NimBLEDevice::startAdvertising();
   }
 } serverCb;
 
@@ -516,6 +626,7 @@ static void bleBegin() {
 
   NimBLEServer* server = NimBLEDevice::createServer();
   server->setCallbacks(&serverCb, false);
+  server->advertiseOnDisconnect(true);
   hid = new NimBLEHIDDevice(server);
   inKbd   = hid->getInputReport(1);
   outKbd  = hid->getOutputReport(1);
@@ -526,10 +637,11 @@ static void bleBegin() {
   hid->setHidInfo(0x00, 0x01);
   hid->setReportMap((uint8_t*)REPORT_MAP, sizeof(REPORT_MAP));
   hid->setBatteryLevel(100);
+  hid->startServices();                       // registers HID, device info and battery
   server->start();
 
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
-  adv->setAppearance(0x03C0);                                 // generic HID
+  adv->setAppearance(0x03C1);                                 // HID keyboard
   adv->addServiceUUID(hid->getHidService()->getUUID());
   adv->enableScanResponse(true);
   adv->setName(name);
@@ -543,6 +655,14 @@ static void gotoMenu() {
   esp_err_t e = p ? esp_ota_set_boot_partition(p) : ESP_ERR_NOT_FOUND;
   if (e != ESP_OK) { logf("[menu] failed: %s", esp_err_to_name(e)); return; }
   logf("[menu] rebooting to boot-menu");
+  if (!screenOn) {                            // wake the panel for boot-menu
+    screenChangedAt = millis() - 1000;
+    screenSet(true);
+    delay(130);
+    screenService();
+  }
+  digitalWrite(PIN_LCD_RST, HIGH);
+  digitalWrite(PIN_LCD_LED, HIGH);
   delay(200);
   ESP.restart();
 }
@@ -562,34 +682,52 @@ static void measurePin(const char* what, int pin) {
        (unsigned long)mx, (unsigned long)(sum / 200), (unsigned long)mn, verdict);
 }
 
-static Device* const ALL_DEVS[] = {&kbd, &mouse};
 static void dividerTest() {
-  detachInterrupt(PIN_M_CLK); detachInterrupt(PIN_K_CLK);
+  detachInterrupt(PIN_A_CLK); detachInterrupt(PIN_B_CLK);
   logf("[test] leave keyboard and mouse untouched");
-  measurePin("mouse DAT", PIN_M_DATA); measurePin("mouse CLK", PIN_M_CLK);
-  measurePin("kbd DAT", PIN_K_DATA);   measurePin("kbd CLK", PIN_K_CLK);
-  kbd.port.attach(); mouse.port.attach();
-  for (Device* d : ALL_DEVS) {
-    d->script = nullptr;
-    if (d->state == D_INIT) { d->state = D_ABSENT; d->retryAt = millis() + 3000; }
+  for (Device& d : devs) logf("[test] %s role=%s", d.name, ROLE_NAME[d.role]);
+  measurePin("portA DAT", PIN_A_DATA); measurePin("portA CLK", PIN_A_CLK);
+  measurePin("portB DAT", PIN_B_DATA); measurePin("portB CLK", PIN_B_CLK);
+  for (Device& d : devs) {
+    d.port.attach();
+    d.script = nullptr; d.probing = false;
+    if (d.state == D_INIT) { d.gone(nullptr); continue; }
+    if (!d.linesHigh()) { logf("[test] %s: nothing connected", d.name); continue; }
+    d.probing = true;
+    d.run(d.role == R_KBD ? KBD_PROBE : ID_PROBE, 1);
   }
-  kbd.probing = true;   kbd.run(KBD_PROBE, 1);
-  mouse.probing = true; mouse.run(MOUSE_PROBE, 1);
 }
 
 static void command(const char* c) {
   if (!strcmp(c, "test")) dividerTest();
   else if (!strcmp(c, "status")) {
-    const char* s[] = {"absent", "initialising", "ready"};
-    logf("kbd=%s err=%lu | mouse=%s id=%u err=%lu | ble=%s bonds=%d | NVS=%s",
-         s[kbd.state], (unsigned long)kbd.port.errors, s[mouse.state], mouse.id,
-         (unsigned long)mouse.port.errors, bleUp ? "connected" : "advertising",
-         NimBLEDevice::getNumBonds(), PS2_NVS);
+    const char* s[] = {"not ready", "initialising", "ready"};
+    for (Device& d : devs)
+      logf("%s: role=%s %s id=%u err=%lu", d.name, ROLE_NAME[d.role], s[d.state], d.id,
+           (unsigned long)d.port.errors);
+    logf("screen=%s | ble=%s bonds=%d | NVS=%s", screenOn ? "on" : "off",
+         bleUp ? "connected" : "advertising", NimBLEDevice::getNumBonds(), PS2_NVS);
   }
-  else if (!strcmp(c, "reinit")) { kbd.startInit(); mouse.startInit(); }
+  else if (!strcmp(c, "reinit")) {
+    for (Device& d : devs) {
+      d.fails = 0;
+      if (d.linesHigh()) d.startInit(); else d.gone(nullptr);
+      logf("%s: role=%s", d.name, d.state == D_INIT ? "detecting" : ROLE_NAME[d.role]);
+    }
+    logf("screen=%s", screenOn ? "on" : "off");
+  }
+  else if (!strcmp(c, "screen")) {
+    screenSet(!screenOn);
+    logf("A=%s B=%s screen=%s", ROLE_NAME[devs[0].role], ROLE_NAME[devs[1].role], screenOn ? "on" : "off");
+  }
   else if (!strcmp(c, "forget")) { NimBLEDevice::deleteAllBonds(); logf("[ble] bonds cleared (nvs_ps2 only)"); }
-  else if (!strcmp(c, "menu")) gotoMenu();
-  else logf("commands: test, status, reinit, forget, menu");
+  else if (!strcmp(c, "menu")) {
+    logf("A=%s B=%s screen=%s", ROLE_NAME[devs[0].role], ROLE_NAME[devs[1].role], screenOn ? "on" : "off");
+    gotoMenu();
+  }
+  else logf("commands: test, status, reinit, screen, forget, menu");
+  if (!strcmp(c, "forget"))
+    logf("A=%s B=%s screen=%s", ROLE_NAME[devs[0].role], ROLE_NAME[devs[1].role], screenOn ? "on" : "off");
 }
 
 static void console(Stream& s, char* buf, uint8_t& n) {
@@ -607,6 +745,7 @@ void setup() {
   Serial.setTxTimeoutMs(0);
   Serial0.begin(115200);
 #endif
+  screenBegin();
   delay(300);
   pinMode(PIN_BOOT, INPUT_PULLUP);
   logf("\nPS/2 -> BLE bridge. Type 'help'.");
@@ -619,18 +758,18 @@ void setup() {
     }
   }
 
-  kbd.name = "keyboard"; kbd.mouse = false;
-  mouse.name = "mouse";  mouse.mouse = true;
-  kbd.port.begin(PIN_K_CLK, PIN_K_DATA);
-  mouse.port.begin(PIN_M_CLK, PIN_M_DATA);
-  kbd.retryAt = mouse.retryAt = millis() + 800;   // let devices finish power-on self-test
+  devs[0].name = "portA"; devs[0].index = 0;
+  devs[1].name = "portB"; devs[1].index = 1;
+  devs[0].port.begin(PIN_A_CLK, PIN_A_DATA);
+  devs[1].port.begin(PIN_B_CLK, PIN_B_DATA);
+  for (Device& d : devs) d.retryAt = millis() + 800;   // let devices finish power-on self-test
 
   bleBegin();
 }
 
 void loop() {
-  kbd.service();
-  mouse.service();
+  for (Device& d : devs) d.service();
+  screenService();
 
   if (bleChanged) {
     bleChanged = false;
@@ -638,13 +777,18 @@ void loop() {
     logf("[ble] %s", bleUp ? "connected" : "disconnected");
   }
 
-  if (ledFromHost >= 0 && kbd.state == D_READY && !kbd.busy()) {
+  if (ledFromHost >= 0) {
     int h = ledFromHost; ledFromHost = -1;
     // HID: Num, Caps, Scroll  ->  PS/2: Scroll, Num, Caps
-    uint8_t v = ((h & 4) ? 1 : 0) | ((h & 1) ? 2 : 0) | ((h & 2) ? 4 : 0);
-    KBD_LED[1].tx = v; KBD_INIT[4].tx = v;
-    kbd.run(KBD_LED, 2);
+    KBD_INIT[3].tx = ((h & 4) ? 1 : 0) | ((h & 1) ? 2 : 0) | ((h & 2) ? 4 : 0);
+    for (Device& d : devs) d.ledPending = d.role == R_KBD;
   }
+  for (Device& d : devs)
+    if (d.ledPending && d.role == R_KBD && d.state == D_READY && !d.busy()) {
+      d.ledPending = false;
+      KBD_LED[d.index][1].tx = KBD_INIT[3].tx;
+      d.run(KBD_LED[d.index], 2);
+    }
 
   bleFlush();
 
