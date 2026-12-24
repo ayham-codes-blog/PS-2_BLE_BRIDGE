@@ -243,7 +243,7 @@ static bool bsHeld = false;             // Backspace used by the menu hotkey
 static volatile bool menuReq = false;
 
 static void kbdKey(uint8_t usage, bool down) {
-  if (!usage) return;
+  if (!usage || (usage > 0x65 && usage < 0xE0)) return;   // outside the report map
   DBG("[key] usage 0x%02X %s%s", usage, down ? "down" : "up", bleUp ? "" : " (BLE not connected)");
   if (usage == 0x47) {                  // Scroll Lock
     if (down && !scrollHeld) { screenToggleReq = true; DBG("[screen] Scroll Lock pressed"); }
@@ -289,6 +289,12 @@ static void mouseButtons(uint8_t b) {
   bq[bqH] = b; bqH = next;
 }
 
+// NimBLE 2.2.3 also has a template notify(array, connHandle). Calling notify(array, 8)
+// picks it and sends to connection 8. Passing a pointer type rules the template out.
+static bool sendReport(NimBLECharacteristic* c, const uint8_t* data, size_t len) {
+  return c->notify(data, len);
+}
+
 static void bleFlush() {
   static uint32_t lastK = 0, lastM = 0;
   uint32_t now = millis();
@@ -306,7 +312,7 @@ static void bleFlush() {
   if (kqH != kqT && now - lastK >= 8) {
     lastK = now;
     static uint8_t tries = 0;
-    bool ok = inKbd->notify(kq[kqT], 8);
+    bool ok = sendReport(inKbd, kq[kqT], sizeof(kq[kqT]));
     DBG("[ble] kbd notify %s mods=%02X key=%02X subscribed=%d", ok ? "ok" : "fail", kq[kqT][0], kq[kqT][2], kbdSub);
     if (ok || ++tries >= 10) { kqT = (kqT + 1) & 31; tries = 0; }
   }
@@ -316,7 +322,7 @@ static void bleFlush() {
     int8_t x = constrain(mX, -127, 127), y = constrain(mY, -127, 127), w = constrain(mW, -127, 127);
     uint8_t b = btn ? bq[bqT] : mBtnSent;
     uint8_t r[4] = {b, (uint8_t)x, (uint8_t)y, (uint8_t)w};
-    bool ok = inMouse->notify(r, 4);
+    bool ok = sendReport(inMouse, r, sizeof(r));
     static uint32_t lastLog = 0;
     if (btn || !ok || now - lastLog > 250) { lastLog = now; DBG("[ble] mouse notify %s btn=%u x=%d y=%d w=%d", ok ? "ok" : "fail", b, x, y, w); }
     if (ok) {
@@ -622,7 +628,7 @@ static const uint8_t REPORT_MAP[] = {
   0x95,0x01, 0x75,0x08, 0x81,0x01,
   0x95,0x05, 0x75,0x01, 0x05,0x08, 0x19,0x01, 0x29,0x05, 0x91,0x02,
   0x95,0x01, 0x75,0x03, 0x91,0x01,
-  0x95,0x06, 0x75,0x08, 0x15,0x00, 0x26,0x91,0x00, 0x05,0x07, 0x19,0x00, 0x29,0x91, 0x81,0x00,
+  0x95,0x06, 0x75,0x08, 0x15,0x00, 0x25,0x65, 0x05,0x07, 0x19,0x00, 0x29,0x65, 0x81,0x00,
   0xC0,
   // Mouse, report ID 2
   0x05,0x01, 0x09,0x02, 0xA1,0x01, 0x85,0x02, 0x09,0x01, 0xA1,0x00,
@@ -674,10 +680,10 @@ static void bleBegin() {
   uint8_t mac[6];
   esp_read_mac(mac, ESP_MAC_BT);
   // Static random address unique to this project (top two bits = 11).
-  uint8_t addr[6] = { mac[5], mac[4], mac[3], (uint8_t)(mac[2] ^ 0x51), (uint8_t)(mac[1] ^ 0x52),
+  uint8_t addr[6] = { mac[5], mac[4], mac[3], (uint8_t)(mac[2] ^ 0x57), (uint8_t)(mac[1] ^ 0x52),
                       (uint8_t)(0xC0 | ((mac[0] ^ 0x32) & 0x3F)) };
   char name[24];
-  snprintf(name, sizeof(name), "PS2 KB %02X%02X", mac[4], mac[5]);
+  snprintf(name, sizeof(name), "PS2 HID %02X%02X", mac[4], mac[5]);
 
   NimBLEDevice::init(name);
   if (!NimBLEDevice::setOwnAddr(addr) || !NimBLEDevice::setOwnAddrType(BLE_OWN_ADDR_RANDOM))
@@ -696,7 +702,7 @@ static void bleBegin() {
   inKbd->setCallbacks(&inputCb);
   inMouse->setCallbacks(&inputCb);
   hid->setManufacturer("DIY");
-  hid->setPnp(0x02, 0x303A, 0x5052, 0x0110);
+  hid->setPnp(0x02, 0x303A, 0x5052, 0x0120);
   hid->setHidInfo(0x00, 0x01);
   hid->setReportMap((uint8_t*)REPORT_MAP, sizeof(REPORT_MAP));
   hid->setBatteryLevel(100);
@@ -813,7 +819,8 @@ void setup() {
   screenBegin();
   delay(300);
   pinMode(PIN_BOOT, INPUT_PULLUP);
-  logf("\nPS/2 -> BLE bridge, build 5. Type 'help'.");
+  logf("\nPS/2 -> BLE bridge, build 6. Type 'help'.");
+  logf("Hotkeys: Scroll Lock / Ctrl+Alt+F12 = screen, Ctrl+Alt+Backspace = boot-menu");
 
   if (!__real_esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_NVS, PS2_NVS)) {
     while (true) {
