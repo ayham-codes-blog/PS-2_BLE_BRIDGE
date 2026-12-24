@@ -6,7 +6,7 @@
  * Port B: DATA=GPIO5  CLK=GPIO6  (shared with the Sega port: never use both at once)
  * Each port auto-detects a keyboard or a mouse.
  *
- * Ctrl+Alt+F12, Scroll Lock or the "screen" command turns the TFT off / on.
+ * Ctrl+Alt+F12, Scroll Lock or the "screen" command turns the TFT backlight off / on.
  * "debug" command toggles live PS/2 and BLE logging (on at boot).
  * BOOT (GPIO0) held 3 s = back to boot-menu
  *
@@ -30,9 +30,6 @@
 #define PIN_B_DATA 5
 #define PIN_B_CLK  6
 #define PIN_LCD_LED  39
-#define PIN_LCD_SCK  48
-#define PIN_LCD_MOSI 12
-#define PIN_LCD_DC   47
 #define PIN_LCD_RST  3
 #define PIN_BOOT   0
 #define PS2_NVS    "nvs_ps2"
@@ -218,6 +215,10 @@ static NimBLEHIDDevice* hid;
 static NimBLECharacteristic *inKbd, *inMouse, *outKbd;
 static volatile bool bleUp = false, bleChanged = false;
 static volatile int ledFromHost = -1;
+static volatile bool bleSecure = false;              // link encrypted
+static volatile bool kbdSub = false, mouseSub = false;
+static volatile uint16_t bleConn = 0;
+static volatile uint32_t bleConnAt = 0;
 
 static uint8_t kMods = 0, kKeys[6] = {0};
 static uint8_t kq[32][8]; static uint8_t kqH = 0, kqT = 0;
@@ -282,11 +283,21 @@ static void bleFlush() {
   static uint32_t lastK = 0, lastM = 0;
   uint32_t now = millis();
   if (!bleUp) return;
+  if (!bleSecure) {                                  // hold reports until encrypted
+    static uint32_t lastNote = 0; static uint16_t askedFor = 0xFFFF; static uint32_t askedAt = 0;
+    if (now - bleConnAt > 3000 && (askedFor != bleConn || askedAt != bleConnAt)) {
+      askedFor = bleConn; askedAt = bleConnAt;
+      NimBLEDevice::startSecurity(bleConn);          // host has not encrypted yet: ask once
+      logf("[ble] requesting encryption");
+    }
+    if ((kqH != kqT || bqH != bqT) && now - lastNote > 2000) { lastNote = now; logf("[ble] reports waiting for encryption"); }
+    return;
+  }
   if (kqH != kqT && now - lastK >= 8) {
     lastK = now;
     static uint8_t tries = 0;
     bool ok = inKbd->notify(kq[kqT], 8);
-    DBG("[ble] kbd notify %s mods=%02X key=%02X", ok ? "ok" : "fail", kq[kqT][0], kq[kqT][2]);
+    DBG("[ble] kbd notify %s mods=%02X key=%02X subscribed=%d", ok ? "ok" : "fail", kq[kqT][0], kq[kqT][2], kbdSub);
     if (ok || ++tries >= 10) { kqT = (kqT + 1) & 31; tries = 0; }
   }
   bool btn = bqH != bqT;
@@ -569,55 +580,28 @@ struct Device {
 
 static Device devs[2];
 
-// ===================== TFT power (CS is tied low) =====================
+// ===================== TFT backlight =====================
+// Only the backlight is switched. The panel is never reset or sent commands,
+// so boot-menu's picture stays in its memory.
 static bool screenOn = true;
-static uint32_t dispOnAt = 0, screenChangedAt = 0;
-
-static void lcdCommand(uint8_t c) {            // slow bit-banged SPI, about 100 kHz
-  digitalWrite(PIN_LCD_DC, LOW);
-  for (int i = 7; i >= 0; i--) {
-    digitalWrite(PIN_LCD_SCK, LOW);
-    digitalWrite(PIN_LCD_MOSI, (c >> i) & 1);
-    delayMicroseconds(5);
-    digitalWrite(PIN_LCD_SCK, HIGH);
-    delayMicroseconds(5);
-  }
-}
 
 static void outputAt(int pin, int level) {     // set the level first: no glitch
   digitalWrite(pin, level); pinMode(pin, OUTPUT); digitalWrite(pin, level);
 }
 
 static void screenBegin() {
-  outputAt(PIN_LCD_RST, HIGH);                 // never reset: keeps boot-menu's picture
+  outputAt(PIN_LCD_RST, HIGH);
   outputAt(PIN_LCD_LED, HIGH);
-  outputAt(PIN_LCD_SCK, LOW);
-  outputAt(PIN_LCD_MOSI, LOW);
-  outputAt(PIN_LCD_DC, LOW);
 }
 
 static void screenSet(bool on) {
-  if (on == screenOn || millis() - screenChangedAt < 200) return;  // panel needs >120 ms
-  screenOn = on; screenChangedAt = millis();
-  if (on) {
-    lcdCommand(0x11);                          // SLPOUT
-    dispOnAt = millis() + 120;
-  } else {
-    dispOnAt = 0;
-    digitalWrite(PIN_LCD_LED, LOW);
-    lcdCommand(0x28);                          // DISPOFF
-    lcdCommand(0x10);                          // SLPIN
-  }
+  screenOn = on;
+  digitalWrite(PIN_LCD_LED, on ? HIGH : LOW);
   logf("[screen] %s", on ? "on" : "off");
 }
 
 static void screenService() {
   if (screenToggleReq) { screenToggleReq = false; screenSet(!screenOn); }
-  if (dispOnAt && (int32_t)(millis() - dispOnAt) >= 0) {
-    dispOnAt = 0;
-    lcdCommand(0x29);                          // DISPON
-    digitalWrite(PIN_LCD_LED, HIGH);
-  }
 }
 
 // ===================== BLE =====================
@@ -639,11 +623,21 @@ static const uint8_t REPORT_MAP[] = {
 
 class ServerCb : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer* s, NimBLEConnInfo& info) override {
+    bleConn = info.getConnHandle(); bleConnAt = millis();
+    bleSecure = info.isEncrypted();
     s->updateConnParams(info.getConnHandle(), 6, 12, 0, 300);
     bleUp = true; bleChanged = true;
+    logf("[ble] connect handle=%u encrypted=%d bonded=%d bonds=%d", info.getConnHandle(),
+         info.isEncrypted(), info.isBonded(), NimBLEDevice::getNumBonds());
   }
-  void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int) override {
-    bleUp = false; bleChanged = true;
+  void onAuthenticationComplete(NimBLEConnInfo& info) override {
+    bleSecure = info.isEncrypted();
+    logf("[ble] auth complete handle=%u encrypted=%d bonded=%d keysize=%u bonds=%d", info.getConnHandle(),
+         info.isEncrypted(), info.isBonded(), info.getSecKeySize(), NimBLEDevice::getNumBonds());
+  }
+  void onDisconnect(NimBLEServer*, NimBLEConnInfo&, int reason) override {
+    bleUp = false; bleSecure = false; kbdSub = false; mouseSub = false; bleChanged = true;
+    logf("[ble] disconnect reason=%d", reason);
   }
 } serverCb;
 
@@ -655,8 +649,14 @@ class LedCb : public NimBLECharacteristicCallbacks {
 } ledCb;
 
 class InputCb : public NimBLECharacteristicCallbacks {
-  void onSubscribe(NimBLECharacteristic*, NimBLEConnInfo&, uint16_t sub) override {
-    DBG("[ble] host subscription=%u (1 = notifications on)", sub);
+  void onSubscribe(NimBLECharacteristic* c, NimBLEConnInfo& info, uint16_t sub) override {
+    bool on = sub & 1;
+    if (c == inKbd) kbdSub = on; else mouseSub = on;
+    logf("[ble] subscribe %s conn=%u attr=%u value=%u encrypted=%d", c == inKbd ? "keyboard" : "mouse",
+         info.getConnHandle(), c->getHandle(), sub, info.isEncrypted());
+  }
+  void onStatus(NimBLECharacteristic* c, int code) override {
+    if (code) DBG("[ble] send error attr=%u code=%d", c->getHandle(), code);
   }
 } inputCb;
 
@@ -664,10 +664,10 @@ static void bleBegin() {
   uint8_t mac[6];
   esp_read_mac(mac, ESP_MAC_BT);
   // Static random address unique to this project (top two bits = 11).
-  uint8_t addr[6] = { mac[5], mac[4], mac[3], (uint8_t)(mac[2] ^ 0x50), (uint8_t)(mac[1] ^ 0x52),
+  uint8_t addr[6] = { mac[5], mac[4], mac[3], (uint8_t)(mac[2] ^ 0x51), (uint8_t)(mac[1] ^ 0x52),
                       (uint8_t)(0xC0 | ((mac[0] ^ 0x32) & 0x3F)) };
   char name[24];
-  snprintf(name, sizeof(name), "PS2 Bridge %02X%02X", mac[4], mac[5]);
+  snprintf(name, sizeof(name), "PS2 KB %02X%02X", mac[4], mac[5]);
 
   NimBLEDevice::init(name);
   if (!NimBLEDevice::setOwnAddr(addr) || !NimBLEDevice::setOwnAddrType(BLE_OWN_ADDR_RANDOM))
@@ -686,7 +686,7 @@ static void bleBegin() {
   inKbd->setCallbacks(&inputCb);
   inMouse->setCallbacks(&inputCb);
   hid->setManufacturer("DIY");
-  hid->setPnp(0x02, 0x303A, 0x5052, 0x0100);
+  hid->setPnp(0x02, 0x303A, 0x5052, 0x0110);
   hid->setHidInfo(0x00, 0x01);
   hid->setReportMap((uint8_t*)REPORT_MAP, sizeof(REPORT_MAP));
   hid->setBatteryLevel(100);
@@ -708,12 +708,6 @@ static void gotoMenu() {
   esp_err_t e = p ? esp_ota_set_boot_partition(p) : ESP_ERR_NOT_FOUND;
   if (e != ESP_OK) { logf("[menu] failed: %s", esp_err_to_name(e)); return; }
   logf("[menu] rebooting to boot-menu");
-  if (!screenOn) {                            // wake the panel for boot-menu
-    screenChangedAt = millis() - 1000;
-    screenSet(true);
-    delay(130);
-    screenService();
-  }
   digitalWrite(PIN_LCD_RST, HIGH);
   digitalWrite(PIN_LCD_LED, HIGH);
   delay(200);
@@ -763,6 +757,7 @@ static void command(const char* c) {
            (unsigned long)d.port.edges, (unsigned long)d.port.glitches);
     logf("screen=%s | ble=%s bonds=%d | NVS=%s", screenOn ? "on" : "off",
          bleUp ? "connected" : "advertising", NimBLEDevice::getNumBonds(), PS2_NVS);
+    logf("encrypted=%d sub keyboard=%d mouse=%d", bleSecure, kbdSub, mouseSub);
   }
   else if (!strcmp(c, "debug")) {
     debugOn = !debugOn;
@@ -808,7 +803,7 @@ void setup() {
   screenBegin();
   delay(300);
   pinMode(PIN_BOOT, INPUT_PULLUP);
-  logf("\nPS/2 -> BLE bridge. Type 'help'.");
+  logf("\nPS/2 -> BLE bridge, build 4. Type 'help'.");
 
   if (!__real_esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_NVS, PS2_NVS)) {
     while (true) {
