@@ -7,7 +7,9 @@
  * Each port auto-detects a keyboard or a mouse.
  *
  * Ctrl+Alt+F12, Scroll Lock or the "screen" command turns the TFT backlight off / on.
- * "debug" command toggles live PS/2 and BLE logging (on at boot).
+ * The backlight starts OFF.
+ * Ctrl+Alt+Backspace (or "menu", or BOOT held 3 s) = back to boot-menu.
+ * "debug" command toggles live PS/2 and BLE logging (off at boot).
  * BOOT (GPIO0) held 3 s = back to boot-menu
  *
  * All NVS access is redirected to the "nvs_ps2" partition. This needs the
@@ -114,7 +116,7 @@ static void logf(const char* fmt, ...) {
 #endif
 }
 
-static bool debugOn = true;
+static bool debugOn = false;
 #define DBG(...) do { if (debugOn) logf(__VA_ARGS__); } while (0)
 
 // ===================== PS/2 line driver =====================
@@ -237,6 +239,8 @@ static void kbdPublish() {
 static volatile bool screenToggleReq = false;
 static bool f12Held = false;            // F12 used by the hotkey: never sent to the host
 static bool scrollHeld = false;         // Scroll Lock is a local key too
+static bool bsHeld = false;             // Backspace used by the menu hotkey
+static volatile bool menuReq = false;
 
 static void kbdKey(uint8_t usage, bool down) {
   if (!usage) return;
@@ -245,6 +249,12 @@ static void kbdKey(uint8_t usage, bool down) {
     if (down && !scrollHeld) { screenToggleReq = true; DBG("[screen] Scroll Lock pressed"); }
     scrollHeld = down;
     return;
+  }
+  if (usage == 0x2A) {                  // Backspace
+    if (bsHeld) { if (!down) bsHeld = false; return; }
+    bool held = false;
+    for (int i = 0; i < 6; i++) held |= kKeys[i] == 0x2A;
+    if (down && !held && (kMods & 0x11) && (kMods & 0x44)) { bsHeld = true; menuReq = true; return; }
   }
   if (usage == 0x45) {                  // F12
     if (f12Held) { if (!down) f12Held = false; return; }
@@ -265,7 +275,7 @@ static void kbdKey(uint8_t usage, bool down) {
     for (int i = 0; i < 6; i++)
       if (!kKeys[i]) { kKeys[i] = usage; kbdPublish(); return; }
 }
-static void kbdReleaseAll() { scrollHeld = false; f12Held = false; kMods = 0; memset(kKeys, 0, 6); kbdPublish(); }
+static void kbdReleaseAll() { bsHeld = false; scrollHeld = false; f12Held = false; kMods = 0; memset(kKeys, 0, 6); kbdPublish(); }
 
 static int32_t mX = 0, mY = 0, mW = 0;
 static uint8_t mBtn = 0, mBtnSent = 0;
@@ -583,7 +593,7 @@ static Device devs[2];
 // ===================== TFT backlight =====================
 // Only the backlight is switched. The panel is never reset or sent commands,
 // so boot-menu's picture stays in its memory.
-static bool screenOn = true;
+static bool screenOn = false;
 
 static void outputAt(int pin, int level) {     // set the level first: no glitch
   digitalWrite(pin, level); pinMode(pin, OUTPUT); digitalWrite(pin, level);
@@ -591,7 +601,7 @@ static void outputAt(int pin, int level) {     // set the level first: no glitch
 
 static void screenBegin() {
   outputAt(PIN_LCD_RST, HIGH);
-  outputAt(PIN_LCD_LED, HIGH);
+  outputAt(PIN_LCD_LED, LOW);                  // start dark
 }
 
 static void screenSet(bool on) {
@@ -803,7 +813,7 @@ void setup() {
   screenBegin();
   delay(300);
   pinMode(PIN_BOOT, INPUT_PULLUP);
-  logf("\nPS/2 -> BLE bridge, build 4. Type 'help'.");
+  logf("\nPS/2 -> BLE bridge, build 5. Type 'help'.");
 
   if (!__real_esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_NVS, PS2_NVS)) {
     while (true) {
@@ -825,6 +835,15 @@ void setup() {
 void loop() {
   for (Device& d : devs) d.service();
   screenService();
+
+  if (menuReq) {
+    menuReq = false;
+    kbdReleaseAll(); mouseButtons(0); mX = mY = mW = 0;
+    uint32_t start = millis();                 // let the release reports go out
+    while (millis() - start < 300) { bleFlush(); delay(2); }
+    logf("[menu] Ctrl+Alt+Backspace -> rebooting to boot-menu");
+    gotoMenu();
+  }
 
   if (bleChanged) {
     bleChanged = false;
