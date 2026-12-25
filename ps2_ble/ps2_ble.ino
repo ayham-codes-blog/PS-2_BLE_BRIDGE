@@ -9,6 +9,7 @@
  * Ctrl+Alt+F12, Scroll Lock or the "screen" command turns the TFT backlight off / on.
  * The backlight starts OFF.
  * Ctrl+Alt+Backspace (or "menu", or BOOT held 3 s) = back to boot-menu.
+ * Ctrl+Alt+- / Ctrl+Alt+= (or "speed <0.5..8.0>") set the PS/2 mouse speed.
  * "debug" command toggles live PS/2 and BLE logging (off at boot).
  * BOOT (GPIO0) held 3 s = back to boot-menu
  *
@@ -16,6 +17,7 @@
  * -Wl,--wrap=... linker flags from the GitHub workflow.
  */
 #include <Arduino.h>
+#include <stdlib.h>
 #include <NimBLEDevice.h>
 #include <NimBLEHIDDevice.h>
 #include <nvs.h>
@@ -240,6 +242,8 @@ static volatile bool screenToggleReq = false;
 static bool f12Held = false;            // F12 used by the hotkey: never sent to the host
 static bool scrollHeld = false;         // Scroll Lock is a local key too
 static bool bsHeld = false;             // Backspace used by the menu hotkey
+static bool spdDnHeld = false, spdUpHeld = false;
+static volatile int8_t speedStepReq = 0;
 static volatile bool menuReq = false;
 
 static void kbdKey(uint8_t usage, bool down) {
@@ -255,6 +259,14 @@ static void kbdKey(uint8_t usage, bool down) {
     bool held = false;
     for (int i = 0; i < 6; i++) held |= kKeys[i] == 0x2A;
     if (down && !held && (kMods & 0x11) && (kMods & 0x44)) { bsHeld = true; menuReq = true; return; }
+  }
+  if (usage == 0x2D || usage == 0x56 || usage == 0x2E || usage == 0x57) {
+    bool slower = usage == 0x2D || usage == 0x56;          // '-' / keypad '-'
+    bool& used = slower ? spdDnHeld : spdUpHeld;           // '=' / keypad '+'
+    if (used) { if (!down) used = false; return; }
+    bool already = false;                                  // held before Ctrl+Alt: let it release
+    for (int i = 0; i < 6; i++) already |= kKeys[i] == usage;
+    if (down && !already && (kMods & 0x11) && (kMods & 0x44)) { used = true; speedStepReq = slower ? -1 : 1; return; }
   }
   if (usage == 0x45) {                  // F12
     if (f12Held) { if (!down) f12Held = false; return; }
@@ -275,11 +287,58 @@ static void kbdKey(uint8_t usage, bool down) {
     for (int i = 0; i < 6; i++)
       if (!kKeys[i]) { kKeys[i] = usage; kbdPublish(); return; }
 }
-static void kbdReleaseAll() { bsHeld = false; scrollHeld = false; f12Held = false; kMods = 0; memset(kKeys, 0, 6); kbdPublish(); }
+static void kbdReleaseAll() { spdDnHeld = spdUpHeld = false; bsHeld = false; scrollHeld = false; f12Held = false; kMods = 0; memset(kKeys, 0, 6); kbdPublish(); }
 
 static int32_t mX = 0, mY = 0, mW = 0;
 static uint8_t mBtn = 0, mBtnSent = 0;
 static uint8_t bq[16]; static uint8_t bqH = 0, bqT = 0;   // button changes, so fast clicks survive
+
+static float mouseSpeed = 2.5f;         // PS/2 mice only; the host's pointer setting is untouched
+static float mFracX = 0, mFracY = 0;    // sub-count remainders
+
+static void mouseStop() { mX = mY = mW = 0; mFracX = mFracY = 0; }
+
+static void mouseAddScaled(int dx, int dy) {
+  // Smooth flick boost: none up to 6 counts per packet, rising to +35 %.
+  int mag = abs(dx) + abs(dy);
+  float boost = mag > 6 ? min((mag - 6) * 0.025f, 0.35f) : 0.0f;
+  float gain = mouseSpeed * (1.0f + boost);
+  mFracX += dx * gain;
+  mFracY += dy * gain;
+  int32_t ix = (int32_t)mFracX, iy = (int32_t)mFracY;
+  mFracX -= ix;
+  mFracY -= iy;
+  // Limit one packet's jump and the unsent backlog, so a glitch cannot fling the pointer.
+  mX = constrain(mX + constrain(ix, -300, 300), -600, 600);
+  mY = constrain(mY + constrain(iy, -300, 300), -600, 600);
+}
+
+static void loadMouseSpeed() {
+  nvs_handle_t h;
+  if (nvs_open_from_partition(PS2_NVS, "ps2", NVS_READONLY, &h) != ESP_OK) return;  // nothing saved yet
+  uint16_t x100 = 0;
+  if (nvs_get_u16(h, "mspeed", &x100) == ESP_OK && x100 >= 50 && x100 <= 800) mouseSpeed = x100 / 100.0f;
+  nvs_close(h);
+}
+
+static void setMouseSpeed(float v) {
+  v = constrain(v, 0.5f, 8.0f);
+  uint16_t x100 = (uint16_t)(v * 100.0f + 0.5f);
+  if (x100 == (uint16_t)(mouseSpeed * 100.0f + 0.5f)) {       // unchanged: no flash write
+    logf("[mouse] speed=%.2fx (unchanged)", mouseSpeed);
+    return;
+  }
+  mouseSpeed = x100 / 100.0f;
+  mFracX = mFracY = 0;
+  nvs_handle_t h;
+  esp_err_t e = nvs_open_from_partition(PS2_NVS, "ps2", NVS_READWRITE, &h);
+  if (e == ESP_OK) {
+    e = nvs_set_u16(h, "mspeed", x100);
+    if (e == ESP_OK) e = nvs_commit(h);
+    nvs_close(h);
+  }
+  logf("[mouse] speed=%.2fx %s", mouseSpeed, e == ESP_OK ? "(saved)" : "(NOT saved)");
+}
 
 static void mouseButtons(uint8_t b) {
   if (b == mBtn) return;
@@ -317,7 +376,7 @@ static void bleFlush() {
     if (ok || ++tries >= 10) { kqT = (kqT + 1) & 31; tries = 0; }
   }
   bool btn = bqH != bqT;
-  if ((btn || mX || mY || mW) && now - lastM >= 10) {
+  if ((btn || mX || mY || mW) && now - lastM >= 8) {
     lastM = now;
     int8_t x = constrain(mX, -127, 127), y = constrain(mY, -127, 127), w = constrain(mW, -127, 127);
     uint8_t b = btn ? bq[bqT] : mBtnSent;
@@ -384,7 +443,7 @@ static const Op RESET_OP[] = { {0xFF,1,2500} };
 static const Op MOUSE_INIT[] = {
   {0xF3,0,0},{200,0,0},{0xF3,0,0},{100,0,0},{0xF3,0,0},{80,0,0},
   {0xF2,1,100},                                         // id: 3 = wheel, 0 = 3-byte
-  {0xF3,0,0},{100,0,0},{0xF4,0,0} };
+  {0xF3,0,0},{200,0,0},{0xF4,0,0} };
 static Op KBD_INIT[] = { {0xF0,0,0},{0x02,0,0},{0xED,0,0},{0x00,0,0},{0xF4,0,0} };
 static Op KBD_LED[2][3] = { { {0xED,0,0},{0x00,0,0},{0xF4,0,0} }, { {0xED,0,0},{0x00,0,0},{0xF4,0,0} } };
 static const Op KBD_PROBE[] = { {0xEE,0,0} };
@@ -410,7 +469,7 @@ struct Device {
   void run(const Op* s, uint8_t n) { script = s; len = n; idx = 0; retries = 0; phase = 0; got = 0; }
 
   void releaseInputs() {
-    if (role == R_MOUSE) { mouseButtons(0); mX = mY = mW = 0; }
+    if (role == R_MOUSE) { mouseButtons(0); mouseStop(); }
     if (role == R_KBD)   kbdReleaseAll();
     plen = 0; hotplug = 0; ks = {};
   }
@@ -438,6 +497,11 @@ struct Device {
     }
     if (script != RESET_OP) DBG("[%s] step 0x%02X failed: %s", name, script[idx].tx, why);
     if (role == R_KBD && state == D_READY) { script = nullptr; return; }  // LED / F4 resend: not fatal
+    if (role == R_MOUSE && state == D_INIT && script == MOUSE_INIT && idx < 9) {
+      // 0-5 wheel probe, 6 read ID, 7-8 sample rate, 9 enable reporting
+      idx = idx < 6 ? 6 : idx == 6 ? 7 : 9;
+      phase = 0; retries = 0; got = 0; return;
+    }
     if (role == R_KBD && state == D_INIT) {            // optional steps: skip ahead to F4
       if (idx < 2)      { idx = 2; phase = 0; retries = 0; got = 0; return; }
       if (idx < 4)      { idx = 4; phase = 0; retries = 0; got = 0; return; }
@@ -508,10 +572,11 @@ struct Device {
     plen = 0;
     uint8_t s = pkt[0];
     if (!(s & 0xC0)) {
-      mX += (int)pkt[1] - ((s & 0x10) ? 256 : 0);
-      mY -= (int)pkt[2] - ((s & 0x20) ? 256 : 0);
+      int dx = (int)pkt[1] - ((s & 0x10) ? 256 : 0);
+      int dy = (int)pkt[2] - ((s & 0x20) ? 256 : 0);
+      mouseAddScaled(dx, -dy);
     }
-    if (id == 3) mW -= (int8_t)pkt[3];
+    if (id == 3) mW = constrain(mW - (int8_t)pkt[3], -127, 127);
     mouseButtons(s & 0x07);
   }
 
@@ -771,13 +836,21 @@ static void command(const char* c) {
     for (Device& d : devs)
       logf("%s: CLK=%d DAT=%d edges=%lu glitches=%lu", d.name, digitalRead(d.port.clk), digitalRead(d.port.dat),
            (unsigned long)d.port.edges, (unsigned long)d.port.glitches);
-    logf("screen=%s | ble=%s bonds=%d | NVS=%s", screenOn ? "on" : "off",
-         bleUp ? "connected" : "advertising", NimBLEDevice::getNumBonds(), PS2_NVS);
+    logf("screen=%s | mouseSpeed=%.2fx | ble=%s bonds=%d | NVS=%s", screenOn ? "on" : "off",
+         mouseSpeed, bleUp ? "connected" : "advertising", NimBLEDevice::getNumBonds(), PS2_NVS);
     logf("encrypted=%d sub keyboard=%d mouse=%d", bleSecure, kbdSub, mouseSub);
   }
   else if (!strcmp(c, "debug")) {
     debugOn = !debugOn;
     logf("debug=%s | A=%s B=%s screen=%s", debugOn ? "on" : "off", ROLE_NAME[devs[0].role], ROLE_NAME[devs[1].role], screenOn ? "on" : "off");
+  }
+  else if (!strncmp(c, "speed", 5) && (c[5] == 0 || c[5] == ' ')) {
+    if (c[5]) {
+      char* end = nullptr;
+      float v = strtof(c + 6, &end);
+      if (end != c + 6 && *end == 0 && v >= 0.5f && v <= 8.0f) setMouseSpeed(v);
+      else logf("usage: speed 0.5 .. 8.0");
+    } else logf("[mouse] speed=%.2fx", mouseSpeed);
   }
   else if (!strcmp(c, "reinit")) {
     for (Device& d : devs) {
@@ -796,7 +869,7 @@ static void command(const char* c) {
     logf("A=%s B=%s screen=%s", ROLE_NAME[devs[0].role], ROLE_NAME[devs[1].role], screenOn ? "on" : "off");
     gotoMenu();
   }
-  else logf("commands: test, status, reinit, screen, debug, forget, menu");
+  else logf("commands: test, status, speed [0.5..8.0], reinit, screen, debug, forget, menu");
   if (!strcmp(c, "forget"))
     logf("A=%s B=%s screen=%s", ROLE_NAME[devs[0].role], ROLE_NAME[devs[1].role], screenOn ? "on" : "off");
 }
@@ -819,8 +892,6 @@ void setup() {
   screenBegin();
   delay(300);
   pinMode(PIN_BOOT, INPUT_PULLUP);
-  logf("\nPS/2 -> BLE bridge, build 6. Type 'help'.");
-  logf("Hotkeys: Scroll Lock / Ctrl+Alt+F12 = screen, Ctrl+Alt+Backspace = boot-menu");
 
   if (!__real_esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_NVS, PS2_NVS)) {
     while (true) {
@@ -836,16 +907,23 @@ void setup() {
   devs[1].port.begin(PIN_B_CLK, PIN_B_DATA);
   for (Device& d : devs) d.retryAt = millis() + 800;   // let devices finish power-on self-test
 
-  bleBegin();
+  bleBegin();                                  // nvs_ps2 is mounted by now
+  loadMouseSpeed();
+  logf("PS/2 -> BLE build 8 | speed %.2fx | ScrollLock or Ctrl+Alt+F12: screen | Ctrl+Alt+-/=: speed | Ctrl+Alt+Backspace: boot-menu", mouseSpeed);
 }
 
 void loop() {
   for (Device& d : devs) d.service();
   screenService();
 
+  if (speedStepReq) {
+    int8_t dir = speedStepReq; speedStepReq = 0;
+    setMouseSpeed(mouseSpeed + dir * 0.5f);
+  }
+
   if (menuReq) {
     menuReq = false;
-    kbdReleaseAll(); mouseButtons(0); mX = mY = mW = 0;
+    kbdReleaseAll(); mouseButtons(0); mouseStop();
     uint32_t start = millis();                 // let the release reports go out
     while (millis() - start < 300) { bleFlush(); delay(2); }
     logf("[menu] Ctrl+Alt+Backspace -> rebooting to boot-menu");
@@ -854,7 +932,7 @@ void loop() {
 
   if (bleChanged) {
     bleChanged = false;
-    kqH = kqT = 0; bqH = bqT = 0; mX = mY = mW = 0; mBtnSent = 0;
+    kqH = kqT = 0; bqH = bqT = 0; mouseStop(); mBtnSent = 0;
     logf("[ble] %s", bleUp ? "connected" : "disconnected");
   }
 
